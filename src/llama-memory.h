@@ -156,6 +156,24 @@ struct llama_memory_i {
 
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
+
+    // range-based state write/read for KV-shelf paging
+    // default no-op implementations so non-KV memory types compile without changes
+    virtual bool state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+        (void) io;
+        (void) seq_id;
+        (void) p0;
+        (void) p1;
+        return false;
+    }
+
+    virtual bool state_read_range(llama_io_read_i & io, llama_seq_id seq_id, llama_pos dst_p0, llama_pos rope_shift) {
+        (void) io;
+        (void) seq_id;
+        (void) dst_p0;
+        (void) rope_shift;
+        return false;
+    }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

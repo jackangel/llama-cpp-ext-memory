@@ -777,6 +777,7 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
+    res &= (self_block_routing_enabled == (mctx->get_block_routing_config().enabled && mctx->get_block_routing_config().use_in_graph_mask && params.ubatch.n_tokens <= 64));
 
     return res;
 }
@@ -3488,6 +3489,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
 
     inp->self_k_rot = mctx_cur->get_k_rot();
     inp->self_v_rot = mctx_cur->get_v_rot();
+    inp->self_block_routing_enabled = mctx_cur->get_block_routing_config().enabled && mctx_cur->get_block_routing_config().use_in_graph_mask && (ubatch.n_tokens <= 64);
 
     return inp;
 }
@@ -3575,8 +3577,130 @@ ggml_tensor * llm_graph_context::build_attn(
         v = mctx_cur->get_v(ctx0, il);
     }
 
-    const auto & kq_mask = inp->self_attn_mask.raw;
+    ggml_tensor * kq_mask = inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
+
+    // Bypass in-graph Quest/InfLLM top-K masking during bulk prefill (n_tokens > 64)
+    // so dense FlashAttention runs at full speed; apply only for decode / small steps.
+    if (!cparams.training && kv_rows == nullptr && kq_mask != nullptr && n_tokens <= 64) {
+        const auto & br_cfg = mctx_cur->get_block_routing_config();
+        if (br_cfg.enabled && br_cfg.use_in_graph_mask && br_cfg.block_size > 0 && br_cfg.top_k_blocks > 0) {
+            ggml_tensor * k_min_full = mctx_cur->get_k_min_tensor(il);
+            ggml_tensor * k_max_full = mctx_cur->get_k_max_tensor(il);
+            ggml_tensor * k_rep_full = mctx_cur->get_k_rep_tensor(il);
+
+            const bool has_tensors = br_cfg.use_quest_bounds
+                ? (k_min_full != nullptr && k_max_full != nullptr)
+                : (k_rep_full != nullptr);
+
+            const int64_t n_kv = kq_mask->ne[0];
+            const int64_t block_size = static_cast<int64_t>(br_cfg.block_size);
+            const int64_t n_sink_blocks = static_cast<int64_t>(br_cfg.n_sink_blocks);
+            const int64_t n_recent_blocks = static_cast<int64_t>(br_cfg.n_recent_blocks);
+
+            if (has_tensors && n_kv > (n_sink_blocks + n_recent_blocks) * block_size) {
+                ggml_tensor * k_ref = br_cfg.use_quest_bounds ? k_min_full : k_rep_full;
+                const int64_t n_blocks_max = k_ref->ne[2];
+                const int64_t n_blocks = std::min<int64_t>(n_blocks_max, (n_kv + block_size - 1) / block_size);
+                const int64_t n_mid = n_blocks - n_sink_blocks - n_recent_blocks;
+                const int64_t top_k_eff = std::min<int64_t>(static_cast<int64_t>(br_cfg.top_k_blocks), n_mid);
+
+                if (n_mid > 0 && top_k_eff > 0 && n_mid > top_k_eff) {
+                    const int64_t d_head = q->ne[0];
+                    const int64_t n_head = q->ne[1];
+                    const int64_t n_tokens_total = q->ne[2];
+                    const int64_t n_tok_s = kq_mask->ne[1];
+                    const int64_t n_stream = kq_mask->ne[3];
+                    const int64_t n_head_kv = k_ref->ne[1];
+
+                    if (n_head_kv > 0 && (n_head % n_head_kv) == 0 && n_tokens_total == n_tok_s * n_stream && k_ref->ne[3] == n_stream) {
+                        const int64_t n_head_per_kv = n_head / n_head_kv;
+
+                        // GQA-grouped query view: [d_head, n_head_per_kv, n_head_kv, n_tok_s * n_stream]
+                        ggml_tensor * q_grouped = ggml_view_4d(ctx0, q,
+                                d_head, n_head_per_kv, n_head_kv, n_tokens_total,
+                                q->nb[1], q->nb[1] * n_head_per_kv, q->nb[2], 0);
+
+                        ggml_tensor * s_quest = nullptr;
+                        if (br_cfg.use_quest_bounds) {
+                            ggml_tensor * k_min_v = ggml_view_4d(ctx0, k_min_full,
+                                    d_head, n_head_kv, n_blocks, n_stream,
+                                    k_min_full->nb[1], k_min_full->nb[2], k_min_full->nb[3], 0);
+                            ggml_tensor * k_max_v = ggml_view_4d(ctx0, k_max_full,
+                                    d_head, n_head_kv, n_blocks, n_stream,
+                                    k_max_full->nb[1], k_max_full->nb[2], k_max_full->nb[3], 0);
+
+                            ggml_tensor * k_min_p = ggml_permute(ctx0, k_min_v, 0, 2, 1, 3);
+                            ggml_tensor * k_max_p = ggml_permute(ctx0, k_max_v, 0, 2, 1, 3);
+
+                            ggml_tensor * s_min = ggml_mul_mat(ctx0, k_min_p, q_grouped);
+                            ggml_tensor * s_max = ggml_mul_mat(ctx0, k_max_p, q_grouped);
+                            // max(s_min, s_max) = s_min + relu(s_max - s_min)
+                            s_quest = ggml_add(ctx0, s_min, ggml_relu(ctx0, ggml_sub(ctx0, s_max, s_min)));
+                        } else {
+                            ggml_tensor * k_rep_v = ggml_view_4d(ctx0, k_rep_full,
+                                    d_head, n_head_kv, n_blocks, n_stream,
+                                    k_rep_full->nb[1], k_rep_full->nb[2], k_rep_full->nb[3], 0);
+                            ggml_tensor * k_rep_p = ggml_permute(ctx0, k_rep_v, 0, 2, 1, 3);
+                            s_quest = ggml_mul_mat(ctx0, k_rep_p, q_grouped);
+                        }
+
+                        // Aggregate over all query heads: [n_head_per_kv, n_head_kv, n_blocks, n_tokens_total] -> [n_blocks, n_tok_s, 1, n_stream]
+                        ggml_tensor * s_perm = ggml_cont(ctx0, ggml_permute(ctx0, s_quest, 1, 2, 0, 3));
+                        ggml_tensor * s_flat = ggml_reshape_4d(ctx0, s_perm, n_head, n_blocks, n_tok_s, n_stream);
+                        ggml_tensor * s_sum  = ggml_sum_rows(ctx0, s_flat);
+                        ggml_tensor * s_blk  = ggml_reshape_4d(ctx0, s_sum, n_blocks, n_tok_s, 1, n_stream);
+
+                        // Score only middle blocks [n_sink_blocks, n_blocks - n_recent_blocks)
+                        ggml_tensor * s_mid = ggml_view_4d(ctx0, s_blk,
+                                n_mid, n_tok_s, 1, n_stream,
+                                s_blk->nb[1], s_blk->nb[2], s_blk->nb[3],
+                                n_sink_blocks * s_blk->nb[0]);
+                        ggml_tensor * top_k_mid_rel = ggml_top_k(ctx0, ggml_cont(ctx0, s_mid), static_cast<int>(top_k_eff));
+
+                        // Expand middle block indices to cell indices: (mid_idx + n_sink_blocks) * block_size + [0..block_size)
+                        ggml_tensor * mid_base = ggml_scale_bias(ctx0,
+                                ggml_cast(ctx0, top_k_mid_rel, GGML_TYPE_F32),
+                                static_cast<float>(block_size),
+                                static_cast<float>(n_sink_blocks * block_size));
+                        mid_base = ggml_reshape_4d(ctx0, mid_base, 1, top_k_eff, n_tok_s, n_stream);
+                        ggml_tensor * blk_offs = ggml_reshape_4d(ctx0,
+                                ggml_arange(ctx0, 0.0f, static_cast<float>(block_size), 1.0f),
+                                block_size, 1, 1, 1);
+                        ggml_tensor * mid_cells = ggml_add(ctx0,
+                                ggml_repeat_4d(ctx0, mid_base, block_size, top_k_eff, n_tok_s, n_stream),
+                                blk_offs);
+                        mid_cells = ggml_reshape_4d(ctx0, mid_cells, top_k_eff * block_size, n_tok_s, 1, n_stream);
+
+                        // Build union with sink and recent blocks
+                        ggml_tensor * sel_cells_f32 = mid_cells;
+                        if (n_sink_blocks > 0) {
+                            const int64_t n_sink_cells = n_sink_blocks * block_size;
+                            ggml_tensor * sink_1d = ggml_arange(ctx0, 0.0f, static_cast<float>(n_sink_cells), 1.0f);
+                            ggml_tensor * sink_4d = ggml_repeat_4d(ctx0,
+                                    ggml_reshape_4d(ctx0, sink_1d, n_sink_cells, 1, 1, 1),
+                                    n_sink_cells, n_tok_s, 1, n_stream);
+                            sel_cells_f32 = ggml_concat(ctx0, sink_4d, sel_cells_f32, 0);
+                        }
+                        if (n_recent_blocks > 0) {
+                            const int64_t n_recent_cells = n_recent_blocks * block_size;
+                            const float recent_start = static_cast<float>((n_blocks - n_recent_blocks) * block_size);
+                            ggml_tensor * recent_1d = ggml_arange(ctx0, recent_start, recent_start + static_cast<float>(n_recent_cells), 1.0f);
+                            ggml_tensor * recent_4d = ggml_repeat_4d(ctx0,
+                                    ggml_reshape_4d(ctx0, recent_1d, n_recent_cells, 1, 1, 1),
+                                    n_recent_cells, n_tok_s, 1, n_stream);
+                            sel_cells_f32 = ggml_concat(ctx0, sel_cells_f32, recent_4d, 0);
+                        }
+
+                        sel_cells_f32 = ggml_clamp(ctx0, sel_cells_f32, 0.0f, static_cast<float>(n_kv - 1));
+                        ggml_tensor * top_k_cells = ggml_cast(ctx0, sel_cells_f32, GGML_TYPE_I32);
+
+                        kq_mask = build_top_k_mask(kq_mask, top_k_cells, il);
+                    }
+                }
+            }
+        }
+    }
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));

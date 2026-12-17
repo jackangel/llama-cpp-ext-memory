@@ -181,6 +181,55 @@ struct llama_context {
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
 
+    size_t kv_shelf_get_size    (llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+    size_t kv_shelf_export_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint8_t * dst, size_t dst_size);
+    size_t kv_shelf_import_range(llama_seq_id seq_id, llama_pos dst_p0, const uint8_t * src, size_t src_size, llama_pos rope_shift);
+    llama_pos kv_window_slide   (llama_seq_id seq_id, llama_pos evict_p0, llama_pos evict_p1);
+
+    bool   kv_block_routing_configure(const llama_kv_block_routing_params & params);
+    size_t kv_shelf_export_block_keys(
+            llama_seq_id seq_id,
+            llama_pos p0,
+            llama_pos p1,
+            uint16_t * k_min_dst,
+            uint16_t * k_max_dst,
+            uint16_t * k_rep_dst,
+            size_t max_elems,
+            uint32_t * out_n_layer,
+            uint32_t * out_n_head_kv,
+            uint32_t * out_d_head);
+    bool   kv_block_router_set_bank(
+            const void * k_min_bank,
+            const void * k_max_bank,
+            const float * scales_bank,
+            size_t n_shelves,
+            uint32_t n_layer,
+            uint32_t n_head_kv,
+            uint32_t d_head,
+            bool is_int8,
+            llama_kv_shelf_pull_cb pull_cb,
+            void * user_data);
+    size_t kv_block_router_score_and_select(
+            const float * q_vec,
+            int32_t layer_id,
+            uint32_t n_head,
+            uint32_t top_k,
+            int32_t * out_shelf_ids,
+            float * out_scores);
+    size_t kv_block_router_get_last_selection(int32_t * out_shelf_ids, size_t max_shelves) const;
+
+private:
+    size_t kv_block_router_score_only(
+            const float * q_vec,
+            int32_t layer_id,
+            uint32_t n_head,
+            uint32_t top_k,
+            int32_t * out_shelf_ids,
+            float * out_scores) const;
+    void kv_block_router_step_pull(llama_seq_id seq_id);
+
+public:
+
     bool state_load_file(
             const char * filepath,
            llama_token * tokens_out,
@@ -464,6 +513,29 @@ private:
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
+
+    struct kv_block_router_state {
+        llama_kv_block_routing_params params = { false, 64, 16, 2, 8, true, 1536 };
+        const void *  k_min_bank  = nullptr;
+        const void *  k_max_bank  = nullptr;
+        const float * scales_bank = nullptr;
+        size_t   n_shelves = 0;
+        uint32_t n_layer   = 0;
+        uint32_t n_head_kv = 0;
+        uint32_t d_head    = 0;
+        bool     is_int8   = false;
+        llama_kv_shelf_pull_cb pull_cb   = nullptr;
+        void *                 user_data = nullptr;
+        int32_t                probe_layer = 0;
+        mutable ggml_tensor *  probe_q_tensor = nullptr;
+        std::vector<float>     q_probe;
+        std::vector<int32_t>   selected_buf;
+        std::vector<float>     scores_buf;
+        std::vector<int32_t>   missing_buf;
+        std::vector<int32_t>   last_selection;
+    };
+
+    kv_block_router_state kv_block_router;
 
     // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
     ggml_context_ptr        ctx_layer_inp_dev;

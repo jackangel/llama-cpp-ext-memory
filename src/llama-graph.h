@@ -442,6 +442,10 @@ public:
 
     llm_attn_mask self_attn_mask;
 
+    // optional fixed-shape block-routing mask/state for per-layer Quest/InfLLM top-K routing
+    ggml_tensor * self_block_top_k_mask = nullptr;
+    bool self_block_routing_enabled = false;
+
     // note: assumes v_rot^2 == I
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;

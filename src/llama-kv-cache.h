@@ -13,6 +13,17 @@ struct llama_hparams;
 struct llama_model;
 struct llama_context;
 
+// Opt-in per-layer, per-KV-head block-key summary configuration (Quest K_min/K_max + InfLLM K_rep)
+struct llama_kv_block_routing_config {
+    bool     enabled          = false; // default disabled for zero overhead
+    uint32_t block_size       = 64;    // L0 shelf size
+    uint32_t top_k_blocks      = 16;    // number of top-K blocks per layer/step
+    uint32_t n_sink_blocks     = 2;     // always-attended initial blocks (e.g., system prompt)
+    uint32_t n_recent_blocks   = 8;     // always-attended local sliding window blocks
+    bool     use_quest_bounds  = true;  // track K_min & K_max per block; otherwise K_rep mean
+    bool     use_in_graph_mask = false; // apply in-graph top-K kq_mask (off by default for 32K dense FA)
+};
+
 //
 // llama_kv_cache
 //
@@ -153,6 +164,9 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    bool state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const override;
+    bool state_read_range (llama_io_read_i  & io, llama_seq_id seq_id, llama_pos dst_p0, llama_pos rope_shift) override;
+
     //
     // llama_kv_cache specific API
     //
@@ -274,6 +288,31 @@ public:
     // collect cell indices in [0, n_kv) for seq_id with position in [p0, p1)
     void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
 
+    //
+    // block-key routing API (opt-in)
+    //
+
+    void configure_block_routing(const llama_kv_block_routing_config & cfg);
+
+    const llama_kv_block_routing_config & get_block_routing_config() const;
+
+    ggml_tensor * get_k_min_tensor(int32_t il) const;
+    ggml_tensor * get_k_max_tensor(int32_t il) const;
+    ggml_tensor * get_k_rep_tensor(int32_t il) const;
+
+    bool is_block_valid(llama_seq_id seq_id, uint32_t block_idx) const;
+    llama_pos get_block_pos_base(llama_seq_id seq_id, uint32_t block_idx) const;
+
+    void update_block_keys_for_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+
+    bool extract_block_keys_range(
+            llama_seq_id seq_id,
+            llama_pos p0,
+            llama_pos p1,
+            std::vector<uint16_t> & k_min_out,
+            std::vector<uint16_t> & k_max_out,
+            std::vector<uint16_t> & k_rep_out) const;
+
 private:
     const llama_model & model;
     const llama_hparams & hparams;
@@ -294,9 +333,15 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+
+        // opt-in block-key summary tensors: F16 [n_embd_head_k, n_head_kv, n_blocks_max, n_stream]
+        ggml_tensor * k_min = nullptr;
+        ggml_tensor * k_max = nullptr;
+        ggml_tensor * k_rep = nullptr;
     };
 
     bool v_trans = true;  // the value tensor is transposed
+    bool offload = false; // whether KV cache buffers are offloaded to layer devices
 
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
@@ -385,6 +430,22 @@ private:
     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
 
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
+
+    // opt-in block-key routing state
+    struct block_routing_stream_state {
+        std::vector<uint8_t>   block_valid;
+        std::vector<uint8_t>   block_dirty;
+        std::vector<llama_pos> block_pos_base;
+    };
+
+    llama_kv_block_routing_config block_routing;
+    uint32_t block_routing_n_blocks_max = 0;
+    llama_memory_bufs block_routing_bufs;
+    std::vector<block_routing_stream_state> block_routing_streams;
+
+    void mark_block_routing_dirty(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+    void refresh_dirty_block_keys(uint32_t strm);
+    void update_block_keys_from_buckets(uint32_t strm, uint32_t b0, const std::vector<std::vector<uint32_t>> & block_cells);
 };
 
 class llama_kv_cache_context : public llama_memory_context_i {
@@ -441,6 +502,11 @@ public:
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
+
+    const llama_kv_block_routing_config & get_block_routing_config() const;
+    ggml_tensor * get_k_min_tensor(int32_t il) const;
+    ggml_tensor * get_k_max_tensor(int32_t il) const;
+    ggml_tensor * get_k_rep_tensor(int32_t il) const;
 
     // store k_cur and v_cur in the cache based on the provided head location
     // note: the heads in k_cur and v_cur should be laid out contiguously in memory

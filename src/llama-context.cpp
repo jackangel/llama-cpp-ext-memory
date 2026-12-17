@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -1892,6 +1893,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         n_reused++;
     } else {
         gf_res_prev_active = nullptr;
+        kv_block_router.probe_q_tensor = nullptr;
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
@@ -2436,8 +2438,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    llama_seq_id last_probe_seq_id = 0;
+
     do {
         const auto & ubatch = mctx->get_ubatch();
+
+        if (ubatch.n_tokens > 0 && ubatch.seq_id && ubatch.seq_id[ubatch.n_tokens - 1]) {
+            last_probe_seq_id = ubatch.seq_id[ubatch.n_tokens - 1][0];
+        }
 
         // count the outputs in this ubatch
         {
@@ -2703,6 +2711,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
+
+    if (kv_block_router.params.enabled && kv_block_router.n_shelves > 0 && kv_block_router.pull_cb != nullptr) {
+        mctx.reset();
+        kv_block_router_step_pull(last_probe_seq_id);
+    }
 
     return 0;
 }
@@ -3348,6 +3361,14 @@ llm_graph_cb llama_context::graph_get_cb() const {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
             ggml_set_name(cur, name);
+        }
+
+        if (kv_block_router.params.enabled && kv_block_router.n_shelves > 0 && kv_block_router.pull_cb != nullptr) {
+            if (il == kv_block_router.probe_layer && strcmp(name, "Qcur") == 0 &&
+                cur->type == GGML_TYPE_F32 && cur->ne[0] == kv_block_router.d_head) {
+                ggml_set_output(cur);
+                kv_block_router.probe_q_tensor = cur;
+            }
         }
 
         // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
@@ -4015,6 +4036,509 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
         io->discard();
         return 0;
     }
+}
+
+size_t llama_context::kv_shelf_get_size(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (!memory) {
+        return 0;
+    }
+
+    llama_io_write_dummy io(false);
+    try {
+        if (!memory->state_write_range(io, seq_id, p0, p1)) {
+            return 0;
+        }
+        return io.n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error getting kv shelf size: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_context::kv_shelf_export_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint8_t * dst, size_t dst_size) {
+    if (!memory || !dst || dst_size == 0) {
+        return 0;
+    }
+
+    try {
+        llama_io_write_host io(dst, dst_size);
+        if (!memory->state_write_range(io, seq_id, p0, p1)) {
+            return 0;
+        }
+        return io.n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error exporting kv shelf range: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_context::kv_shelf_import_range(llama_seq_id seq_id, llama_pos dst_p0, const uint8_t * src, size_t src_size, llama_pos rope_shift) {
+    if (!memory || !src || src_size == 0) {
+        return 0;
+    }
+
+    size_t n_bytes = 0;
+    {
+        llama_io_read_host io(src, src_size);
+        try {
+            if (!memory->state_read_range(io, seq_id, dst_p0, rope_shift)) {
+                io.discard();
+                return 0;
+            }
+            n_bytes = io.n_bytes();
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: error importing kv shelf range: %s\n", __func__, err.what());
+            io.discard();
+            return 0;
+        }
+    }
+
+    // llama_io_read_host flushes tensor data into the KV cache in its destructor,
+    // so memory_update(false) must run after io goes out of scope.
+    if (rope_shift != 0) {
+        memory_update(false);
+    }
+
+    return n_bytes;
+}
+
+llama_pos llama_context::kv_window_slide(llama_seq_id seq_id, llama_pos evict_p0, llama_pos evict_p1) {
+    if (!memory || seq_id < 0) {
+        return -2;
+    }
+
+    if (evict_p0 < 0) {
+        evict_p0 = 0;
+    }
+
+    if (evict_p1 <= evict_p0) {
+        return memory->seq_pos_max(seq_id);
+    }
+
+    memory->seq_rm(seq_id, evict_p0, evict_p1);
+    memory->seq_add(seq_id, evict_p1, -1, -(evict_p1 - evict_p0));
+    memory_update(false);
+
+    return memory->seq_pos_max(seq_id);
+}
+
+bool llama_context::kv_block_routing_configure(const llama_kv_block_routing_params & params) {
+    kv_block_router.params = params;
+    if (kv_block_router.params.block_size == 0) {
+        kv_block_router.params.block_size = 64;
+    }
+
+    if (!memory) {
+        return false;
+    }
+
+    auto * kv = dynamic_cast<llama_kv_cache *>(memory.get());
+    if (!kv) {
+        return false;
+    }
+
+    llama_kv_block_routing_config cfg;
+    cfg.enabled          = kv_block_router.params.enabled;
+    cfg.block_size       = kv_block_router.params.block_size;
+    cfg.top_k_blocks     = kv_block_router.params.top_k_blocks;
+    cfg.n_sink_blocks     = kv_block_router.params.n_sink_blocks;
+    cfg.n_recent_blocks   = kv_block_router.params.n_recent_blocks;
+    cfg.use_quest_bounds  = kv_block_router.params.use_quest_bounds;
+    cfg.use_in_graph_mask = kv_block_router.params.use_in_graph_mask;
+
+    kv->configure_block_routing(cfg);
+    gf_res_prev_active = nullptr;
+    kv_block_router.probe_q_tensor = nullptr;
+    return true;
+}
+
+size_t llama_context::kv_shelf_export_block_keys(
+        llama_seq_id seq_id,
+        llama_pos p0,
+        llama_pos p1,
+        uint16_t * k_min_dst,
+        uint16_t * k_max_dst,
+        uint16_t * k_rep_dst,
+        size_t max_elems,
+        uint32_t * out_n_layer,
+        uint32_t * out_n_head_kv,
+        uint32_t * out_d_head) {
+    if (!memory || seq_id < 0) {
+        return 0;
+    }
+
+    auto * kv = dynamic_cast<llama_kv_cache *>(memory.get());
+    if (!kv) {
+        return 0;
+    }
+
+    std::vector<uint16_t> k_min_vec;
+    std::vector<uint16_t> k_max_vec;
+    std::vector<uint16_t> k_rep_vec;
+    if (!kv->extract_block_keys_range(seq_id, p0, p1, k_min_vec, k_max_vec, k_rep_vec) || k_min_vec.empty()) {
+        return 0;
+    }
+
+    const auto layer_ids = kv->get_layer_ids();
+    const uint32_t n_layer   = static_cast<uint32_t>(layer_ids.size());
+    const uint32_t first_il  = layer_ids.empty() ? 0u : layer_ids[0];
+    const uint32_t n_head_kv = model.hparams.n_head_kv(first_il);
+    const uint32_t d_head    = model.hparams.n_embd_head_k(first_il);
+
+    if (out_n_layer)   { *out_n_layer   = n_layer; }
+    if (out_n_head_kv) { *out_n_head_kv = n_head_kv; }
+    if (out_d_head)    { *out_d_head    = d_head; }
+
+    const size_t n_elems = k_min_vec.size();
+    if (!k_min_dst && !k_max_dst && !k_rep_dst) {
+        return n_elems;
+    }
+
+    if (max_elems < n_elems) {
+        return 0;
+    }
+
+    if (k_min_dst) {
+        std::memcpy(k_min_dst, k_min_vec.data(), n_elems * sizeof(uint16_t));
+    }
+    if (k_max_dst) {
+        std::memcpy(k_max_dst, k_max_vec.data(), n_elems * sizeof(uint16_t));
+    }
+    if (k_rep_dst) {
+        std::memcpy(k_rep_dst, k_rep_vec.data(), n_elems * sizeof(uint16_t));
+    }
+
+    return n_elems;
+}
+
+bool llama_context::kv_block_router_set_bank(
+        const void * k_min_bank,
+        const void * k_max_bank,
+        const float * scales_bank,
+        size_t n_shelves,
+        uint32_t n_layer,
+        uint32_t n_head_kv,
+        uint32_t d_head,
+        bool is_int8,
+        llama_kv_shelf_pull_cb pull_cb,
+        void * user_data) {
+    if (n_shelves == 0) {
+        kv_block_router.k_min_bank  = nullptr;
+        kv_block_router.k_max_bank  = nullptr;
+        kv_block_router.scales_bank = nullptr;
+        kv_block_router.n_shelves   = 0;
+        kv_block_router.n_layer     = 0;
+        kv_block_router.n_head_kv   = 0;
+        kv_block_router.d_head      = 0;
+        kv_block_router.is_int8     = false;
+        kv_block_router.pull_cb     = nullptr;
+        kv_block_router.user_data   = nullptr;
+        kv_block_router.probe_q_tensor = nullptr;
+        kv_block_router.last_selection.clear();
+        gf_res_prev_active = nullptr;
+        return true;
+    }
+
+    if (!k_min_bank || n_layer == 0 || n_head_kv == 0 || d_head == 0) {
+        return false;
+    }
+
+    kv_block_router.k_min_bank  = k_min_bank;
+    kv_block_router.k_max_bank  = k_max_bank;
+    kv_block_router.scales_bank = scales_bank;
+    kv_block_router.n_shelves   = n_shelves;
+    kv_block_router.n_layer     = n_layer;
+    kv_block_router.n_head_kv   = n_head_kv;
+    kv_block_router.d_head      = d_head;
+    kv_block_router.is_int8     = is_int8;
+    kv_block_router.pull_cb     = pull_cb;
+    kv_block_router.user_data   = user_data;
+    kv_block_router.probe_q_tensor = nullptr;
+    kv_block_router.last_selection.clear();
+    gf_res_prev_active = nullptr;
+    return true;
+}
+
+size_t llama_context::kv_block_router_score_only(
+        const float * q_vec,
+        int32_t layer_id,
+        uint32_t n_head,
+        uint32_t top_k,
+        int32_t * out_shelf_ids,
+        float * out_scores) const {
+    if (!q_vec || !out_shelf_ids || top_k == 0) {
+        return 0;
+    }
+
+    if (kv_block_router.n_shelves == 0 || !kv_block_router.k_min_bank) {
+        return 0;
+    }
+
+    if (layer_id < 0 || static_cast<uint32_t>(layer_id) >= kv_block_router.n_layer) {
+        return 0;
+    }
+
+    const uint32_t n_head_kv = kv_block_router.n_head_kv;
+    const uint32_t d_head    = kv_block_router.d_head;
+    const uint32_t n_layer   = kv_block_router.n_layer;
+    if (n_head == 0 || n_head_kv == 0 || d_head == 0 || (n_head % n_head_kv) != 0) {
+        return 0;
+    }
+
+    const uint32_t gqa_group = n_head / n_head_kv;
+    const bool use_quest = kv_block_router.params.use_quest_bounds && (kv_block_router.k_max_bank != nullptr);
+    const size_t k = std::min<size_t>(top_k, kv_block_router.n_shelves);
+    const size_t shelf_stride = static_cast<size_t>(n_layer) * n_head_kv * d_head;
+    const size_t layer_offset = static_cast<size_t>(layer_id) * n_head_kv * d_head;
+    const size_t scale_shelf_stride = static_cast<size_t>(n_layer) * n_head_kv;
+    const size_t scale_layer_offset = static_cast<size_t>(layer_id) * n_head_kv;
+    const float inv_n_head = 1.0f / static_cast<float>(n_head);
+
+    struct scored_shelf {
+        int32_t id;
+        float   score;
+    };
+
+    auto is_better = [](const scored_shelf & a, const scored_shelf & b) {
+        if (a.score != b.score) {
+            return a.score > b.score;
+        }
+        return a.id < b.id;
+    };
+
+    std::vector<scored_shelf> heap;
+    heap.reserve(k);
+
+    const uint16_t * k_min_f16 = kv_block_router.is_int8 ? nullptr : static_cast<const uint16_t *>(kv_block_router.k_min_bank);
+    const uint16_t * k_max_f16 = kv_block_router.is_int8 ? nullptr : static_cast<const uint16_t *>(kv_block_router.k_max_bank);
+    const int8_t *   k_min_i8  = kv_block_router.is_int8 ? static_cast<const int8_t *>(kv_block_router.k_min_bank) : nullptr;
+    const int8_t *   k_max_i8  = kv_block_router.is_int8 ? static_cast<const int8_t *>(kv_block_router.k_max_bank) : nullptr;
+    const float *    scales    = kv_block_router.scales_bank;
+
+    for (size_t s = 0; s < kv_block_router.n_shelves; ++s) {
+        const size_t base = s * shelf_stride + layer_offset;
+        const size_t scale_base = s * scale_shelf_stride + scale_layer_offset;
+        float total_score = 0.0f;
+
+        if (!kv_block_router.is_int8) {
+            for (uint32_t h_kv = 0; h_kv < n_head_kv; ++h_kv) {
+                const uint16_t * km_ptr = k_min_f16 + base + static_cast<size_t>(h_kv) * d_head;
+                const uint16_t * kx_ptr = use_quest ? (k_max_f16 + base + static_cast<size_t>(h_kv) * d_head) : nullptr;
+
+                for (uint32_t g = 0; g < gqa_group; ++g) {
+                    const float * q_ptr = q_vec + static_cast<size_t>(h_kv * gqa_group + g) * d_head;
+                    float head_score = 0.0f;
+                    if (use_quest) {
+                        for (uint32_t d = 0; d < d_head; ++d) {
+                            const float qv = q_ptr[d];
+                            const float kmin = ggml_fp16_to_fp32(km_ptr[d]);
+                            const float kmax = ggml_fp16_to_fp32(kx_ptr[d]);
+                            head_score += std::max(qv * kmin, qv * kmax);
+                        }
+                    } else {
+                        for (uint32_t d = 0; d < d_head; ++d) {
+                            head_score += q_ptr[d] * ggml_fp16_to_fp32(km_ptr[d]);
+                        }
+                    }
+                    total_score += head_score;
+                }
+            }
+        } else {
+            for (uint32_t h_kv = 0; h_kv < n_head_kv; ++h_kv) {
+                const float scale = scales ? scales[scale_base + h_kv] : 1.0f;
+                const int8_t * km_ptr = k_min_i8 + base + static_cast<size_t>(h_kv) * d_head;
+                const int8_t * kx_ptr = use_quest ? (k_max_i8 + base + static_cast<size_t>(h_kv) * d_head) : nullptr;
+
+                for (uint32_t g = 0; g < gqa_group; ++g) {
+                    const float * q_ptr = q_vec + static_cast<size_t>(h_kv * gqa_group + g) * d_head;
+                    float head_score = 0.0f;
+                    if (use_quest) {
+                        for (uint32_t d = 0; d < d_head; ++d) {
+                            const float qv = q_ptr[d];
+                            const float kmin = static_cast<float>(km_ptr[d]) * scale;
+                            const float kmax = static_cast<float>(kx_ptr[d]) * scale;
+                            head_score += std::max(qv * kmin, qv * kmax);
+                        }
+                    } else {
+                        for (uint32_t d = 0; d < d_head; ++d) {
+                            head_score += q_ptr[d] * (static_cast<float>(km_ptr[d]) * scale);
+                        }
+                    }
+                    total_score += head_score;
+                }
+            }
+        }
+
+        const scored_shelf cand { static_cast<int32_t>(s), total_score * inv_n_head };
+        if (heap.size() < k) {
+            heap.push_back(cand);
+            std::push_heap(heap.begin(), heap.end(), is_better);
+        } else if (is_better(cand, heap.front())) {
+            std::pop_heap(heap.begin(), heap.end(), is_better);
+            heap.back() = cand;
+            std::push_heap(heap.begin(), heap.end(), is_better);
+        }
+    }
+
+    std::sort(heap.begin(), heap.end(), is_better);
+
+    for (size_t i = 0; i < heap.size(); ++i) {
+        out_shelf_ids[i] = heap[i].id;
+        if (out_scores) {
+            out_scores[i] = heap[i].score;
+        }
+    }
+
+    return heap.size();
+}
+
+size_t llama_context::kv_block_router_score_and_select(
+        const float * q_vec,
+        int32_t layer_id,
+        uint32_t n_head,
+        uint32_t top_k,
+        int32_t * out_shelf_ids,
+        float * out_scores) {
+    const size_t n_sel = kv_block_router_score_only(
+            q_vec, layer_id, n_head, top_k, out_shelf_ids, out_scores);
+    if (n_sel == 0) {
+        return 0;
+    }
+
+    kv_block_router.missing_buf.clear();
+    for (size_t i = 0; i < n_sel; ++i) {
+        const int32_t sid = out_shelf_ids[i];
+        bool found = false;
+        for (int32_t prev_sid : kv_block_router.last_selection) {
+            if (prev_sid == sid) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            kv_block_router.missing_buf.push_back(sid);
+        }
+    }
+
+    kv_block_router.last_selection.assign(out_shelf_ids, out_shelf_ids + n_sel);
+
+    if (kv_block_router.pull_cb && !kv_block_router.missing_buf.empty()) {
+        kv_block_router.pull_cb(
+                kv_block_router.user_data,
+                layer_id,
+                kv_block_router.missing_buf.data(),
+                kv_block_router.missing_buf.size(),
+                -1);
+    }
+
+    return n_sel;
+}
+
+void llama_context::kv_block_router_step_pull(llama_seq_id seq_id) {
+    if (!kv_block_router.params.enabled ||
+        kv_block_router.n_shelves == 0 ||
+        kv_block_router.pull_cb == nullptr ||
+        !memory) {
+        return;
+    }
+
+    ggml_tensor * t_q = kv_block_router.probe_q_tensor;
+    if (t_q == nullptr || t_q->type != GGML_TYPE_F32 || !ggml_is_contiguous(t_q)) {
+        return;
+    }
+
+    const uint32_t d_head = static_cast<uint32_t>(t_q->ne[0]);
+    const uint32_t n_head = static_cast<uint32_t>(t_q->ne[1]);
+    const int64_t  n_tok  = t_q->ne[2];
+    if (d_head != kv_block_router.d_head ||
+        kv_block_router.n_head_kv == 0 ||
+        (n_head % kv_block_router.n_head_kv) != 0 ||
+        n_tok <= 0) {
+        return;
+    }
+
+    ggml_backend_t backend_q = ggml_backend_sched_get_tensor_backend(sched.get(), t_q);
+    if (backend_q == nullptr) {
+        return;
+    }
+
+    const size_t n_q_elems = static_cast<size_t>(n_head) * d_head;
+    kv_block_router.q_probe.resize(n_q_elems);
+    const size_t offset = static_cast<size_t>(n_tok - 1) * n_q_elems * sizeof(float);
+
+    ggml_backend_tensor_get(t_q, kv_block_router.q_probe.data(), offset, n_q_elems * sizeof(float));
+
+    const uint32_t top_k = kv_block_router.params.top_k_blocks > 0
+        ? kv_block_router.params.top_k_blocks
+        : 1;
+    kv_block_router.selected_buf.resize(top_k);
+    kv_block_router.scores_buf.resize(top_k);
+
+    const size_t n_sel = kv_block_router_score_only(
+            kv_block_router.q_probe.data(),
+            kv_block_router.probe_layer,
+            n_head,
+            top_k,
+            kv_block_router.selected_buf.data(),
+            kv_block_router.scores_buf.data());
+    if (n_sel == 0) {
+        return;
+    }
+
+    kv_block_router.missing_buf.clear();
+    for (size_t i = 0; i < n_sel; ++i) {
+        const int32_t sid = kv_block_router.selected_buf[i];
+        bool found = false;
+        for (int32_t prev_sid : kv_block_router.last_selection) {
+            if (prev_sid == sid) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            kv_block_router.missing_buf.push_back(sid);
+        }
+    }
+
+    kv_block_router.last_selection.assign(
+            kv_block_router.selected_buf.begin(),
+            kv_block_router.selected_buf.begin() + n_sel);
+
+    if (kv_block_router.missing_buf.empty()) {
+        return;
+    }
+
+    // Ensure all device work is finished before pull_cb mutates the KV cache
+    synchronize();
+
+    const llama_pos pos_max = memory->seq_pos_max(seq_id);
+    const llama_pos recall_dst_p0 = (pos_max >= 0) ? (pos_max + 1) : 0;
+
+    const bool pulled = kv_block_router.pull_cb(
+            kv_block_router.user_data,
+            kv_block_router.probe_layer,
+            kv_block_router.missing_buf.data(),
+            kv_block_router.missing_buf.size(),
+            recall_dst_p0);
+
+    if (pulled) {
+        if (auto * kv = dynamic_cast<llama_kv_cache *>(memory.get())) {
+            const llama_pos refresh_p1 = memory->seq_pos_max(seq_id) + 1;
+            if (refresh_p1 > recall_dst_p0) {
+                kv->update_block_keys_for_cells(seq_id, recall_dst_p0, refresh_p1);
+            }
+        }
+    }
+}
+
+size_t llama_context::kv_block_router_get_last_selection(int32_t * out_shelf_ids, size_t max_shelves) const {
+    const size_t n = kv_block_router.last_selection.size();
+    if (!out_shelf_ids || max_shelves == 0) {
+        return n;
+    }
+    const size_t count = std::min(n, max_shelves);
+    std::memcpy(out_shelf_ids, kv_block_router.last_selection.data(), count * sizeof(int32_t));
+    return count;
 }
 
 bool llama_context::state_load_file(const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
@@ -5174,6 +5698,125 @@ size_t llama_state_seq_load_file(llama_context * ctx, const char * filepath, lla
         LLAMA_LOG_ERROR("%s: error loading sequence state file: %s\n", __func__, err.what());
         return 0;
     }
+}
+
+size_t llama_kv_shelf_get_size(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (!ctx) {
+        return 0;
+    }
+    ctx->synchronize();
+    return ctx->kv_shelf_get_size(seq_id, p0, p1);
+}
+
+size_t llama_kv_shelf_export_range(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint8_t * dst, size_t dst_size) {
+    if (!ctx) {
+        return 0;
+    }
+    ctx->synchronize();
+    return ctx->kv_shelf_export_range(seq_id, p0, p1, dst, dst_size);
+}
+
+size_t llama_kv_shelf_import_range(llama_context * ctx, llama_seq_id seq_id, llama_pos dst_p0, const uint8_t * src, size_t src_size, llama_pos rope_shift) {
+    if (!ctx) {
+        return 0;
+    }
+    ctx->synchronize();
+    return ctx->kv_shelf_import_range(seq_id, dst_p0, src, src_size, rope_shift);
+}
+
+llama_pos llama_kv_window_slide(llama_context * ctx, llama_seq_id seq_id, llama_pos evict_p0, llama_pos evict_p1) {
+    if (!ctx) {
+        return -2;
+    }
+    ctx->synchronize();
+    return ctx->kv_window_slide(seq_id, evict_p0, evict_p1);
+}
+
+struct llama_kv_block_routing_params llama_kv_block_routing_default_params(void) {
+    struct llama_kv_block_routing_params params;
+    params.enabled            = false;
+    params.block_size         = 64;
+    params.top_k_blocks       = 16;
+    params.n_sink_blocks      = 2;
+    params.n_recent_blocks    = 8;
+    params.use_quest_bounds   = true;
+    params.recall_band_tokens = 1536;
+    params.use_in_graph_mask  = false;
+    return params;
+}
+
+bool llama_kv_block_routing_configure(llama_context * ctx, struct llama_kv_block_routing_params params) {
+    if (!ctx) {
+        return false;
+    }
+    ctx->synchronize();
+    return ctx->kv_block_routing_configure(params);
+}
+
+size_t llama_kv_shelf_export_block_keys(
+        llama_context * ctx,
+        llama_seq_id seq_id,
+        llama_pos p0,
+        llama_pos p1,
+        uint16_t * k_min_dst,
+        uint16_t * k_max_dst,
+        uint16_t * k_rep_dst,
+        size_t max_elems,
+        uint32_t * out_n_layer,
+        uint32_t * out_n_head_kv,
+        uint32_t * out_d_head) {
+    if (!ctx) {
+        return 0;
+    }
+    ctx->synchronize();
+    return ctx->kv_shelf_export_block_keys(
+            seq_id, p0, p1, k_min_dst, k_max_dst, k_rep_dst, max_elems,
+            out_n_layer, out_n_head_kv, out_d_head);
+}
+
+bool llama_kv_block_router_set_bank(
+        llama_context * ctx,
+        const void * k_min_bank,
+        const void * k_max_bank,
+        const float * scales_bank,
+        size_t n_shelves,
+        uint32_t n_layer,
+        uint32_t n_head_kv,
+        uint32_t d_head,
+        bool is_int8,
+        llama_kv_shelf_pull_cb pull_cb,
+        void * user_data) {
+    if (!ctx) {
+        return false;
+    }
+    return ctx->kv_block_router_set_bank(
+            k_min_bank, k_max_bank, scales_bank, n_shelves,
+            n_layer, n_head_kv, d_head, is_int8, pull_cb, user_data);
+}
+
+size_t llama_kv_block_router_score_and_select(
+        llama_context * ctx,
+        const float * q_vec,
+        int32_t layer_id,
+        uint32_t n_head,
+        uint32_t top_k,
+        int32_t * out_shelf_ids,
+        float * out_scores) {
+    if (!ctx) {
+        return 0;
+    }
+    return ctx->kv_block_router_score_and_select(
+            q_vec, layer_id, n_head, top_k, out_shelf_ids, out_scores);
+}
+
+size_t llama_kv_block_router_get_last_selection(
+        llama_context * ctx,
+        int32_t * out_shelf_ids,
+        size_t max_shelves) {
+    if (!ctx) {
+        return 0;
+    }
+    return ctx->kv_block_router_get_last_selection(out_shelf_ids, max_shelves);
 }
 
 // compat: llama_batch -> llama_batch_ext -> encode/decode

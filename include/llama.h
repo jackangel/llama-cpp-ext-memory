@@ -959,6 +959,135 @@ extern "C" {
            llama_state_seq_flags   flags);
 
     //
+    // Range-based KV-shelf paging and in-place window sliding
+    //
+
+    // Returns the exact size in bytes needed to export the KV-cache cells of `seq_id`
+    // in the half-open position range [p0, p1).
+    // p0 < 0 : [0, p1)
+    // p1 < 0 : [p0, inf)
+    // Returns 0 if the range is empty or range export is unsupported.
+    LLAMA_API size_t llama_kv_shelf_get_size(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                       llama_pos   p0,
+                       llama_pos   p1);
+
+    // Exports the KV-cache cells of `seq_id` in the half-open position range [p0, p1)
+    // into `dst` (up to `dst_size` bytes).
+    // p0 < 0 : [0, p1)
+    // p1 < 0 : [p0, inf)
+    // Returns the number of bytes written, or 0 on error / insufficient `dst_size`.
+    LLAMA_API size_t llama_kv_shelf_export_range(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                       llama_pos   p0,
+                       llama_pos   p1,
+                         uint8_t * dst,
+                          size_t   dst_size);
+
+    // Imports a KV-shelf blob from `src` (`src_size` bytes) into `seq_id` starting at `dst_p0`.
+    // Imported cell positions are re-anchored relative to `dst_p0`, and `rope_shift` is applied
+    // in-place (via `seq_add` + `memory_update(false)`) when `rope_shift != 0` so K-vectors
+    // match their new positions immediately.
+    // Returns the number of bytes read, or 0 on error.
+    LLAMA_API size_t llama_kv_shelf_import_range(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                       llama_pos   dst_p0,
+                   const uint8_t * src,
+                          size_t   src_size,
+                       llama_pos   rope_shift);
+
+    // Removes KV-cache cells for `seq_id` in the half-open range [evict_p0, evict_p1),
+    // shifts [evict_p1, +inf) left by -(evict_p1 - evict_p0), and triggers `memory_update(false)`
+    // so RoPE K-shift runs immediately in-place.
+    // evict_p0 < 0 : [0, evict_p1)
+    // Returns the new `seq_pos_max(seq_id)`, -1 if the sequence is empty, or -2 on error.
+    LLAMA_API llama_pos llama_kv_window_slide(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                       llama_pos   evict_p0,
+                       llama_pos   evict_p1);
+
+    //
+    // Per-layer block-key routing configuration, block-key export, and 8M-token off-window router
+    //
+
+    struct llama_kv_block_routing_params {
+        bool     enabled;
+        uint32_t block_size;
+        uint32_t top_k_blocks;
+        uint32_t n_sink_blocks;
+        uint32_t n_recent_blocks;
+        bool     use_quest_bounds;
+        uint32_t recall_band_tokens;
+        bool     use_in_graph_mask;
+    };
+
+    LLAMA_API struct llama_kv_block_routing_params llama_kv_block_routing_default_params(void);
+
+    LLAMA_API bool llama_kv_block_routing_configure(
+            struct llama_context * ctx,
+            struct llama_kv_block_routing_params params);
+
+    // Exports F16 per-layer, per-KV-head block keys (K_min, K_max, K_rep) for [p0, p1)
+    // (typically one 64-token shelf).
+    // Returns the exact element count (n_layer * n_head_kv * d_head per block), or 0 on error.
+    // If all destination pointers are NULL, returns the required element count and populates
+    // out_n_layer, out_n_head_kv, and out_d_head without copying.
+    LLAMA_API size_t llama_kv_shelf_export_block_keys(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                       llama_pos   p0,
+                       llama_pos   p1,
+                        uint16_t * k_min_dst,
+                        uint16_t * k_max_dst,
+                        uint16_t * k_rep_dst,
+                          size_t   max_elems,
+                        uint32_t * out_n_layer,
+                        uint32_t * out_n_head_kv,
+                        uint32_t * out_d_head);
+
+    typedef bool (*llama_kv_shelf_pull_cb)(
+            void * user_data,
+            int32_t layer_id,
+            const int32_t * shelf_ids,
+            size_t n_shelves,
+            llama_pos dst_p0);
+
+    // Registers a non-owning view over a host-RAM / mmap-backed 8M-token L0 block-key bank
+    // (layout: [n_shelves, n_layer, n_head_kv, d_head], F16 or int8 + scales [n_shelves, n_layer, n_head_kv]).
+    LLAMA_API bool llama_kv_block_router_set_bank(
+            struct llama_context * ctx,
+            const void * k_min_bank,
+            const void * k_max_bank,
+            const float * scales_bank,
+            size_t n_shelves,
+            uint32_t n_layer,
+            uint32_t n_head_kv,
+            uint32_t d_head,
+            bool is_int8,
+            llama_kv_shelf_pull_cb pull_cb,
+            void * user_data);
+
+    // Scores q_vec [n_head, d_head] (GQA-grouped to n_head_kv) against the registered
+    // off-window L0 block-key bank for `layer_id` and returns up to `top_k` shelf IDs and scores.
+    LLAMA_API size_t llama_kv_block_router_score_and_select(
+            struct llama_context * ctx,
+            const float * q_vec,
+            int32_t layer_id,
+            uint32_t n_head,
+            uint32_t top_k,
+            int32_t * out_shelf_ids,
+            float * out_scores);
+
+    LLAMA_API size_t llama_kv_block_router_get_last_selection(
+            struct llama_context * ctx,
+            int32_t * out_shelf_ids,
+            size_t max_shelves);
+
+    //
     // Decoding
     //
 
